@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Grist Geocode Tool</title>
+    <script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 20px; color: #333; background: #f8f9fa; }
+        .tool { max-width: 640px; margin: 0 auto; }
+        h1 { font-size: 18px; font-weight: 700; color: #264653; margin-bottom: 4px; }
+        .subtitle { font-size: 12px; color: #888; margin-bottom: 24px; }
+        .form-group { margin-bottom: 16px; }
+        .form-group label { display: block; font-size: 11px; font-weight: 600; color: #555; text-transform: uppercase; letter-spacing: 0.3px; margin-bottom: 6px; }
+        .form-group select { width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 8px; font-size: 13px; }
+        .form-group .hint { font-size: 10px; color: #aaa; margin-top: 4px; }
+        .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .checkbox-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto; padding: 8px; border: 1px solid #eee; border-radius: 8px; background: #fff; }
+        .checkbox-item { display: flex; align-items: center; gap: 4px; font-size: 12px; padding: 4px 8px; border-radius: 4px; background: #f8f8f8; }
+        .checkbox-item:hover { background: #e8f5e9; }
+        .btn { padding: 10px 20px; border: 1px solid #ddd; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+        .btn:hover { background: #f0f0f0; }
+        .btn-primary { background: #16b378; color: #fff; border-color: #16b378; }
+        .btn-primary:hover { background: #12956a; }
+        .btn-danger { background: #e53935; color: #fff; border-color: #e53935; }
+        .btn-danger:hover { background: #c62828; }
+        .btn-row { display: flex; gap: 8px; margin-top: 16px; }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        /* Progress */
+        .progress-area { margin-top: 20px; padding: 16px; background: #fff; border: 1px solid #eee; border-radius: 10px; }
+        .progress-bar-bg { height: 8px; background: #eee; border-radius: 4px; overflow: hidden; margin: 10px 0; }
+        .progress-bar { height: 100%; background: #16b378; border-radius: 4px; transition: width 0.3s; }
+        .progress-text { font-size: 12px; color: #555; }
+        .progress-stats { display: flex; justify-content: space-between; font-size: 11px; color: #888; margin-top: 6px; }
+
+        /* Log */
+        .log { margin-top: 16px; max-height: 200px; overflow-y: auto; font-family: 'SF Mono', monospace; font-size: 10px; background: #1a1a2e; color: #e0e0e0; padding: 12px; border-radius: 8px; }
+        .log .success { color: #16b378; }
+        .log .error { color: #e53935; }
+        .log .skip { color: #f4a261; }
+
+        /* Status */
+        .status { padding: 10px 14px; border-radius: 8px; font-size: 12px; margin-bottom: 12px; }
+        .status-success { background: #e1fede; color: #16b378; }
+        .status-error { background: #fef0f0; color: #e53935; }
+        .status-info { background: #e3f2fd; color: #1565c0; }
+    </style>
+</head>
+<body>
+<div class="tool">
+    <h1>📍 Geocode Tool</h1>
+    <div class="subtitle">Batch geocode addresses and write coordinates back to Grist</div>
+    <div id="app"><div class="status status-info">Connecting to Grist...</div></div>
+</div>
+
+<script>
+(async function() {
+    "use strict";
+
+    grist.ready({ requiredAccess: "full", columns: [] });
+
+    const app = document.getElementById("app");
+    let schema = {};
+    let isRunning = false;
+    let shouldStop = false;
+
+    // ── Grist helpers ──────────────────────────────────────────────────────
+    async function fetchTable(tableId) {
+        const data = await grist.docApi.fetchTable(tableId);
+        const columns = Object.keys(data);
+        if (columns.length === 0) return [];
+        const rowCount = data.id ? data.id.length : data[columns[0]].length;
+        const rows = [];
+        for (let i = 0; i < rowCount; i++) {
+            const row = {};
+            for (const col of columns) row[col] = data[col][i];
+            rows.push(row);
+        }
+        return rows;
+    }
+
+    async function getSchema() {
+        const tables = await fetchTable("_grist_Tables");
+        const columns = await fetchTable("_grist_Tables_column");
+        const result = {};
+        tables.forEach(t => {
+            if (t.tableId && !t.tableId.startsWith("_grist") && !t.tableId.startsWith("GristHidden")) {
+                result[t.tableId] = { id: t.id, columns: [] };
+            }
+        });
+        columns.forEach(c => {
+            const table = tables.find(t => t.id === c.parentId);
+            if (table && result[table.tableId] && c.colId && !c.colId.startsWith("gristHelper")) {
+                result[table.tableId].columns.push({ name: c.colId, type: c.type, label: c.label || c.colId });
+            }
+        });
+        return result;
+    }
+
+    // ── Geocoding via Nominatim (OpenStreetMap) ─────────────────────────────
+    async function geocodeAddress(addressString) {
+        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(addressString)}`;
+        const res = await fetch(url, {
+            headers: { "User-Agent": "GristGeocodeWidget/1.0" }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (data.length === 0) return null;
+        return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+    }
+
+    // Rate limiter: 1 request per second for Nominatim
+    function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+    // ── UI Rendering ──────────────────────────────────────────────────────
+    function renderForm() {
+        const tableOptions = Object.keys(schema).map(t => `<option value="${t}">${t}</option>`).join("");
+
+        app.innerHTML = `
+            <div id="status-area"></div>
+            <div class="form-group">
+                <label>Table</label>
+                <select id="geo-table" onchange="onTableChange()">
+                    <option value="">-- Select table --</option>
+                    ${tableOptions}
+                </select>
+            </div>
+
+            <div id="field-config" style="display: none;">
+                <div class="form-group">
+                    <label>Address fields (checked fields will be combined for geocoding)</label>
+                    <div class="checkbox-list" id="address-fields"></div>
+                    <div class="hint">Select one or more fields. They'll be joined with commas for the geocoding query.</div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Latitude column (Numeric)</label>
+                        <select id="lat-col"></select>
+                    </div>
+                    <div class="form-group">
+                        <label>Longitude column (Numeric)</label>
+                        <select id="lng-col"></select>
+                    </div>
+                </div>
+
+                <div class="btn-row">
+                    <button class="btn btn-primary" id="btn-scan" onclick="scanRecords()">🔍 Scan for missing coordinates</button>
+                </div>
+
+                <div id="scan-result" style="margin-top: 16px;"></div>
+                <div id="progress-area"></div>
+                <div id="log-area"></div>
+            </div>
+        `;
+    }
+
+    window.onTableChange = () => {
+        const tableId = document.getElementById("geo-table").value;
+        const config = document.getElementById("field-config");
+        if (!tableId || !schema[tableId]) { config.style.display = "none"; return; }
+        config.style.display = "block";
+
+        const cols = schema[tableId].columns;
+        const textCols = cols.filter(c => c.type === "Text" || c.type.startsWith("Choice") || c.type.startsWith("Ref:"));
+        const numCols = cols.filter(c => c.type === "Numeric" || c.type === "Int");
+
+        // Address checkboxes
+        document.getElementById("address-fields").innerHTML = textCols.map(c =>
+            `<label class="checkbox-item"><input type="checkbox" value="${c.name}"> ${c.label}</label>`
+        ).join("");
+
+        // Lat/Lng dropdowns
+        const numOptions = `<option value="">-- Select --</option>` + numCols.map(c => `<option value="${c.name}">${c.label}</option>`).join("");
+        document.getElementById("lat-col").innerHTML = numOptions;
+        document.getElementById("lng-col").innerHTML = numOptions;
+
+        // Auto-select likely candidates
+        numCols.forEach(c => {
+            if (c.name.toLowerCase().includes("lat")) document.getElementById("lat-col").value = c.name;
+            if (c.name.toLowerCase().includes("lon") || c.name.toLowerCase().includes("lng")) document.getElementById("lng-col").value = c.name;
+        });
+
+        document.getElementById("scan-result").innerHTML = "";
+        document.getElementById("progress-area").innerHTML = "";
+        document.getElementById("log-area").innerHTML = "";
+    };
+
+    // ── Scan & Geocode ─────────────────────────────────────────────────────
+    let pendingRows = [];
+
+    window.scanRecords = async () => {
+        const tableId = document.getElementById("geo-table").value;
+        const latCol = document.getElementById("lat-col").value;
+        const lngCol = document.getElementById("lng-col").value;
+        const addressFields = [...document.querySelectorAll("#address-fields input:checked")].map(el => el.value);
+
+        if (!tableId || !latCol || !lngCol || addressFields.length === 0) {
+            showStatus("Please select table, address fields, and coordinate columns", "error");
+            return;
+        }
+
+        try {
+            const rows = await fetchTable(tableId);
+            pendingRows = rows.filter(row => {
+                const hasAddress = addressFields.some(f => row[f] && String(row[f]).trim());
+                const missingCoords = !row[latCol] || !row[lngCol] || row[latCol] === 0 || row[lngCol] === 0;
+                return hasAddress && missingCoords;
+            });
+
+            const total = rows.length;
+            const alreadyDone = rows.filter(r => r[latCol] && r[lngCol] && r[latCol] !== 0).length;
+
+            document.getElementById("scan-result").innerHTML = `
+                <div class="status status-info">
+                    <strong>${pendingRows.length}</strong> records need geocoding<br>
+                    <span style="font-size: 11px;">${alreadyDone} already have coordinates · ${total} total records</span>
+                </div>
+                ${pendingRows.length > 0 ? `
+                <div class="btn-row">
+                    <button class="btn btn-primary" id="btn-start" onclick="startGeocoding()">▶ Start Geocoding (${pendingRows.length} records)</button>
+                </div>
+                <div class="hint" style="margin-top: 8px;">Rate: ~1 per second (Nominatim limit). Estimated time: ~${Math.ceil(pendingRows.length / 60)} min</div>
+                ` : ""}
+            `;
+        } catch(e) {
+            showStatus("Scan failed: " + e.message, "error");
+        }
+    };
+
+    window.startGeocoding = async () => {
+        if (isRunning) return;
+        isRunning = true;
+        shouldStop = false;
+
+        const tableId = document.getElementById("geo-table").value;
+        const latCol = document.getElementById("lat-col").value;
+        const lngCol = document.getElementById("lng-col").value;
+        const addressFields = [...document.querySelectorAll("#address-fields input:checked")].map(el => el.value);
+
+        const total = pendingRows.length;
+        let done = 0, success = 0, failed = 0, skipped = 0;
+        const logLines = [];
+
+        function updateUI() {
+            const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+            document.getElementById("progress-area").innerHTML = `
+                <div class="progress-area">
+                    <div class="progress-text">Geocoding: ${done} / ${total}</div>
+                    <div class="progress-bar-bg"><div class="progress-bar" style="width: ${pct}%"></div></div>
+                    <div class="progress-stats">
+                        <span>✅ ${success} success</span>
+                        <span>❌ ${failed} failed</span>
+                        <span>⏭ ${skipped} skipped</span>
+                    </div>
+                    <div class="btn-row" style="margin-top: 10px;">
+                        <button class="btn btn-danger" onclick="stopGeocoding()">⏹ Stop</button>
+                    </div>
+                </div>
+            `;
+            document.getElementById("log-area").innerHTML = `<div class="log">${logLines.slice(-50).join("<br>")}</div>`;
+        }
+
+        for (const row of pendingRows) {
+            if (shouldStop) { logLines.push(`<span class="skip">⏹ Stopped by user</span>`); break; }
+
+            const addressParts = addressFields.map(f => row[f]).filter(Boolean).map(v => String(v).trim()).filter(v => v);
+            const addressString = addressParts.join(", ");
+
+            if (!addressString) {
+                skipped++;
+                done++;
+                logLines.push(`<span class="skip">⏭ Row ${row.id}: no address</span>`);
+                updateUI();
+                continue;
+            }
+
+            try {
+                const result = await geocodeAddress(addressString);
+                if (result) {
+                    await grist.docApi.applyUserActions([
+                        ["UpdateRecord", tableId, row.id, { [latCol]: result.lat, [lngCol]: result.lng }]
+                    ]);
+                    success++;
+                    logLines.push(`<span class="success">✅ Row ${row.id}: ${addressString} → ${result.lat.toFixed(4)}, ${result.lng.toFixed(4)}</span>`);
+                } else {
+                    failed++;
+                    logLines.push(`<span class="error">❌ Row ${row.id}: "${addressString}" — not found</span>`);
+                }
+            } catch(e) {
+                failed++;
+                logLines.push(`<span class="error">❌ Row ${row.id}: ${e.message}</span>`);
+            }
+
+            done++;
+            updateUI();
+            await delay(1100); // Nominatim rate limit: 1 req/sec
+        }
+
+        isRunning = false;
+        logLines.push(`<br><strong>Done! ${success} geocoded, ${failed} failed, ${skipped} skipped.</strong>`);
+        updateUI();
+        showStatus(`Geocoding complete: ${success} updated, ${failed} failed`, success > 0 ? "success" : "error");
+    };
+
+    window.stopGeocoding = () => { shouldStop = true; };
+
+    function showStatus(msg, type) {
+        const area = document.getElementById("status-area");
+        if (area) {
+            area.innerHTML = `<div class="status status-${type}">${msg}</div>`;
+            setTimeout(() => { if (area) area.innerHTML = ""; }, 8000);
+        }
+    }
+
+    // ── Initialise ──────────────────────────────────────────────────────────
+    setTimeout(async () => {
+        try {
+            schema = await getSchema();
+            renderForm();
+        } catch(e) {
+            app.innerHTML = `<div class="status status-error">Error: ${e.message}</div>`;
+        }
+    }, 500);
+
+})();
+</script>
+</body>
+</html>
